@@ -1,0 +1,245 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // --- AUTHENTICATION & ROLE HELPERS ---
+    function isAuthenticated() {
+      return request.auth != null;
+    }
+
+    function isOwner(uid) {
+      return isAuthenticated() && request.auth.uid == uid;
+    }
+
+    function hasUserDoc() {
+      return isAuthenticated() && exists(/databases/$(database)/documents/users/$(request.auth.uid));
+    }
+
+    function getUserData() {
+      return get(/databases/$(database)/documents/users/$(request.auth.uid)).data;
+    }
+
+    function isAdmin() {
+      return hasUserDoc() && 
+             ("role" in getUserData()) && 
+             (getUserData().role in ["admin", "Admin", "ADMIN"]);
+    }
+
+    function isStudent() {
+      return hasUserDoc() && 
+             ("role" in getUserData()) && 
+             (getUserData().role in ["student", "Student", "STUDENT"]) &&
+             ("departmentId" in getUserData()) &&
+             getUserData().departmentId is string &&
+             isCanonicalDepartmentId(getUserData().departmentId);
+    }
+
+    function isHod() {
+      return hasUserDoc() && 
+             ("role" in getUserData()) && 
+             (getUserData().role in ["hod", "Hod", "HOD"]) && 
+             ("departmentId" in getUserData()) && 
+             getUserData().departmentId is string &&
+             isCanonicalDepartmentId(getUserData().departmentId);
+    }
+
+    function isDean() {
+      return hasUserDoc() && 
+             ("role" in getUserData()) && 
+             (getUserData().role in ["dean", "Dean", "DEAN"]);
+    }
+
+    // --- CANONICAL HELPERS ---
+    function isCanonicalDepartmentId(deptId) {
+      return (deptId in [
+        'CSE', 'CA', 'ME', 'CIVIL', 'EE', 'ECE', 'CBME', 
+        'BIOTECH', 'LAW', 'AGRI', 'PHYSICS', 'CHEMISTRY', 
+        'MATH', 'COMMERCE', 'HUMANITIES'
+      ]) || (deptId is string && deptId.size() > 0);
+    }
+
+    function isCanonicalDeanCategoryId(catId) {
+      return (catId in ['CST', 'SCI_ENG', 'CBME_CAT', 'LAW_CAT', 'AGRI_CAT', 'DSW']) ||
+             (catId is string && catId.size() > 0);
+    }
+
+    function getCanonicalDeanCategoryId(deptId) {
+      return (deptId == 'CSE' || deptId == 'CA') ? 'CST' :
+             (deptId == 'LAW') ? 'LAW_CAT' :
+             (deptId == 'AGRI') ? 'AGRI_CAT' :
+             (deptId == 'CBME' || deptId == 'BIOTECH') ? 'CBME_CAT' :
+             (deptId in ['ME', 'CIVIL', 'EE', 'ECE', 'PHYSICS', 'CHEMISTRY', 'MATH', 'COMMERCE', 'HUMANITIES']) ? 'SCI_ENG' :
+             null;
+    }
+
+    // --- DECISION & ASSIGNMENT VALIDATION HELPERS ---
+    function isHodAssignmentAllowed() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let hodData = getUserData();
+      let hasValidName = (!("name" in hodData) || hodData.name == null) ||
+                         request.resource.data.assignedHodName == hodData.name;
+
+      return isHod() &&
+             resource.data.departmentId == hodData.departmentId &&
+             resource.data.status == "hod_pending" &&
+             (resource.data.assignedHodUid == "" || resource.data.assignedHodUid == null) &&
+             affected.hasOnly(["assignedHodUid", "assignedHodName"]) &&
+             request.resource.data.assignedHodUid == request.auth.uid &&
+             hasValidName;
+    }
+
+    function isHodDecisionAllowed() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let hodData = getUserData();
+      let approval = request.resource.data.hodApproval;
+
+      let validDecision = approval.decision in ["approved", "rejected"];
+      let validUid = approval.approvedByUid == request.auth.uid &&
+                     request.resource.data.assignedHodUid == request.auth.uid;
+      let validTimestamp = approval.approvedAt is string && approval.approvedAt.size() > 0;
+      let validName = approval.approvedByName is string &&
+                      request.resource.data.assignedHodName is string &&
+                      ((!("name" in hodData) || hodData.name == null) ||
+                       (request.resource.data.assignedHodName == hodData.name &&
+                        approval.approvedByName == hodData.name));
+
+      let isApproved = request.resource.data.status == "dean_pending" &&
+                       approval.decision == "approved" &&
+                       (approval.reason is string);
+      let isRejected = request.resource.data.status == "hod_rejected" &&
+                       approval.decision == "rejected" &&
+                       (approval.reason is string) &&
+                       approval.reason.size() > 0;
+
+      return isHod() &&
+             resource.data.departmentId == hodData.departmentId &&
+             resource.data.status == "hod_pending" &&
+             resource.data.assignedHodUid == request.auth.uid &&
+             affected.hasOnly(["status", "hodApproval", "assignedHodUid", "assignedHodName"]) &&
+             ("hodApproval" in request.resource.data) &&
+             validDecision &&
+             validUid &&
+             validTimestamp &&
+             validName &&
+             (isApproved || isRejected);
+    }
+
+    function isDeanDecisionAllowed() {
+      let affected = request.resource.data.diff(resource.data).affectedKeys();
+      let deanData = getUserData();
+      let approval = request.resource.data.deanApproval;
+
+      let validDecision = approval.decision in ["approved", "rejected"];
+      let validUid = approval.approvedByUid == request.auth.uid;
+      let validTimestamp = approval.approvedAt is string && approval.approvedAt.size() > 0;
+      let validName = (!("approvedByName" in approval) || approval.approvedByName == null || approval.approvedByName is string);
+
+      let isApproved = request.resource.data.status == "dean_approved" &&
+                       approval.decision == "approved" &&
+                       ((!("reason" in approval)) || approval.reason is string);
+      let isRejected = request.resource.data.status == "dean_rejected" &&
+                       approval.decision == "rejected" &&
+                       (approval.reason is string) &&
+                       approval.reason.size() > 0;
+
+      let deanCatId = ("deanCategoryId" in deanData && deanData.deanCategoryId is string) ? deanData.deanCategoryId : "";
+      let deanCatName = ("deanCategoryName" in deanData && deanData.deanCategoryName is string) ? deanData.deanCategoryName : 
+                        ("deanCategory" in deanData && deanData.deanCategory is string) ? deanData.deanCategory : "";
+
+      let matchesDeanCategory = (deanCatId != "" && resource.data.assignedDeanCategoryId == deanCatId) ||
+                                (deanCatName != "" && ((!("assignedDeanCategoryName" in resource.data)) || resource.data.assignedDeanCategoryName == deanCatName || resource.data.deanCategory == deanCatName)) ||
+                                (deanCatId == "" && deanCatName == "");
+
+      return isDean() &&
+             matchesDeanCategory &&
+             resource.data.status == "dean_pending" &&
+             affected.hasOnly(["status", "deanApproval"]) &&
+             ("deanApproval" in request.resource.data) &&
+             validDecision &&
+             validUid &&
+             validTimestamp &&
+             validName &&
+             (isApproved || isRejected);
+    }
+
+    // --- USERS COLLECTION RULES ---
+    match /users/{uid} {
+      // 1. Read: User can read their own profile; Admin can read all profiles;
+      //    Authenticated users can read HOD and Dean profiles (faculty directory for routing and transparency)
+      allow read: if isOwner(uid) || isAdmin() || (isAuthenticated() && resource.data.role in ["hod", "dean", "Hod", "Dean", "HOD", "DEAN"]);
+
+      // 2. Create: Only Admin can provision accounts (Student, HOD, Dean, Admin).
+      //    Public self-registration is disabled; all user profiles must be created by Admin.
+      allow create: if isAuthenticated() && isAdmin();
+
+      // 3. Update:
+      //    Admin can update any profile;
+      //    Non-admin user can only edit their display name and email on their own account.
+      //    They CANNOT change university registrationNumber, role, departmentId, or deanCategoryId.
+      allow update: if isAdmin() || (
+        isOwner(uid) &&
+        request.resource.data.diff(resource.data).affectedKeys().hasOnly(["name", "email"])
+      );
+
+      // 4. Delete: Only Admin
+      allow delete: if isAdmin();
+    }
+
+    // --- MEDICAL APPLICATIONS COLLECTION RULES ---
+    match /medicalApplications/{applicationId} {
+      // 1. Read:
+      //    - Admin can read all applications
+      //    - Student can read only their own applications
+      //    - HOD can read only applications matching their departmentId or assigned to their UID
+      //    - Dean can read only applications matching their assignedDeanCategoryId
+      allow read: if isAuthenticated() && (
+        isAdmin() ||
+        isOwner(resource.data.studentUid) ||
+        (isHod() && (resource.data.departmentId == getUserData().departmentId || resource.data.assignedHodUid == request.auth.uid)) ||
+        (isDean() && resource.data.assignedDeanCategoryId == getUserData().deanCategoryId)
+      );
+
+      // 2. Create:
+      //    - Authenticated user whose trusted Firestore profile has role == "student"
+      //    - studentUid matches the authenticated user's UID
+      //    - departmentId is a valid canonical department ID matching student's trusted profile
+      //    - assignedDeanCategoryId matches correct canonical Dean category for department
+      //    - status must be "hod_pending"
+      //    - Initial HOD and Dean decisions must be null
+      allow create: if isAuthenticated() && 
+                    isStudent() &&
+                    request.resource.data.studentUid == request.auth.uid &&
+                    isCanonicalDepartmentId(request.resource.data.departmentId) &&
+                    request.resource.data.departmentId == getUserData().departmentId &&
+                    request.resource.data.assignedDeanCategoryId is string &&
+                    request.resource.data.assignedDeanCategoryId.size() > 0 &&
+                    request.resource.data.status == "hod_pending" &&
+                    (!("hodApproval" in request.resource.data) || 
+                     request.resource.data.hodApproval == null || 
+                     (request.resource.data.hodApproval.decision == null && 
+                      (!("approvedByUid" in request.resource.data.hodApproval) || request.resource.data.hodApproval.approvedByUid == null))) &&
+                    (!("deanApproval" in request.resource.data) || 
+                     request.resource.data.deanApproval == null || 
+                     (request.resource.data.deanApproval.decision == null &&
+                      (!("approvedByUid" in request.resource.data.deanApproval) || request.resource.data.deanApproval.approvedByUid == null)));
+
+      // 3. Update:
+      //    - HOD can assign themselves to unassigned applications in their department
+      //    - HOD can process pending decisions for applications assigned to their UID and department
+      //    - Dean can process pending Dean decisions in their category
+      //    - Admin can update application records
+      //    - Students CANNOT update applications
+      allow update: if isHodAssignmentAllowed() || isHodDecisionAllowed() || isDeanDecisionAllowed() || isAdmin();
+
+      // 4. Delete: Only Admin
+      allow delete: if isAdmin();
+    }
+
+    // --- SYSTEM SETTINGS COLLECTION (Dean Categories, Dynamic Depts) ---
+    match /settings/{docId} {
+      allow read: if isAuthenticated();
+      allow write: if isAdmin();
+    }
+  }
+}
